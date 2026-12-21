@@ -534,8 +534,8 @@ class Pipeline:
                 [YTDLP, *YTDLP_EXTRA, "-f", f"bv*[height<={args.height}]+ba/b", "-g", args.url],
                 capture_output=True, text=True, check=True,
             ).stdout.strip().splitlines()
-            fifo_av = str(ROOT / "assets" / "av.mkv")
-            fifo_pcm = str(ROOT / "assets" / "pcm.pipe")
+            fifo_av = f"/tmp/ytsub-av-{os.getpid()}.mkv"
+            fifo_pcm = f"/tmp/ytsub-pcm-{os.getpid()}.pipe"
             for f in (fifo_av, fifo_pcm):
                 if Path(f).exists():
                     os.unlink(f)
