@@ -36,6 +36,9 @@ from test_vad_asr import make_vad
 ROOT = Path(__file__).parent
 SRT_PATH = ROOT / "assets" / "live.srt"
 SOCK_PATH = "/tmp/ytsub-mpv.sock"
+_venv_ytdlp = Path(sys.executable).parent / "yt-dlp"
+YTDLP = str(_venv_ytdlp) if _venv_ytdlp.exists() else "yt-dlp"
+YTDLP_EXTRA = ["--remote-components", "ejs:github"] if _venv_ytdlp.exists() else []
 
 SYSTEM = (
     "你是直播字幕翻译。把用户给的外语字幕翻译成简体中文，口语化、简洁，"
@@ -232,7 +235,6 @@ class Pipeline:
         self.t1 = None
         self.p0 = None
         self.unpaused = False
-        self.calibrated = False
         self.finished = threading.Event()
         self.paused_total = 0.0
         self.pause_start = None
@@ -240,12 +242,6 @@ class Pipeline:
         self.sub_added = False
         self.last_tail = ""
         self.audio_fed = 0.0
-        self.est_samples = []
-        self.cal_time = None
-        self.cal_start = None
-        self._prev = None
-        self._rate_base = None
-        self._audio_rate = None
         self.lock = threading.Lock()
         self.stats = {"segments": 0, "late": 0, "asr": 0.0, "mt": 0.0, "stalls": 0}
 
@@ -280,8 +276,6 @@ class Pipeline:
             pass
 
     def write_srt(self):
-        if not self.calibrated and not self.args.local:
-            return
         with self.lock:
             lines = []
             for i, ev in enumerate(sorted(self.events, key=lambda e: e[0]), 1):
@@ -303,15 +297,18 @@ class Pipeline:
             except Exception:
                 pass
 
-    def audio_reader(self, proc):
+    def audio_reader(self, proc, fifo_pcm):
         try:
-            self._audio_reader(proc)
+            stream = open(fifo_pcm, "rb") if fifo_pcm else proc.stdout
+            self._audio_reader(stream)
+            if fifo_pcm:
+                stream.close()
         except Exception:
             import traceback
             traceback.print_exc()
             self.asr_queue.put(None)
 
-    def _audio_reader(self, proc):
+    def _audio_reader(self, stream):
         import wave
 
         vad = make_vad(max_speech=self.args.max_speech, min_silence=0.45)
@@ -326,7 +323,7 @@ class Pipeline:
         cap.setsampwidth(2)
         cap.setframerate(16000)
         while True:
-            raw = proc.stdout.read(window * 2)
+            raw = stream.read(window * 2)
             if not raw:
                 break
             if self.t0 is None:
@@ -470,7 +467,7 @@ class Pipeline:
         a = start + off
         b = end + off + 0.3
         now = self.mpv_time_now()
-        if self.calibrated and now is not None and a < now - 0.5:
+        if now is not None and a < now - 0.5:
             late_by = now - a
             self.stats["late"] += 1
             if self.args.stall and late_by > 1.0 and self.pause_until is None:
@@ -490,90 +487,16 @@ class Pipeline:
         with self.lock:
             for ev in self.events:
                 if abs(ev[4] - raw_start) < 0.01:
-                    if self.calibrated and now is not None and ev[1] < now:
+                    if now is not None and ev[1] < now:
+                        print(f"[fill-skip] 过期 raw={raw_start:.2f} ev_end={ev[1]:.2f} now={now:.2f}", flush=True)
                         break
                     ev[2] = zh
                     break
-
-    def sample_sync(self):
-        # 两侧都匀速前进（处于直播边缘）时，est = cache - audio_fed 才是可靠的 K 估计。
-        # 卡顿/追赶期间一律拒绝，避免污染校准。
-        try:
-            pos = self.ipc.get("time-pos")
-            ct = self.ipc.get("demuxer-cache-time")
-        except Exception:
-            self._prev = None
-            return None
-        now = time.time()
-        if pos is None or ct is None:
-            self._prev = None
-            return None
-        pos, ct = float(pos), float(ct)
-        healthy = False
-        if self._prev is not None:
-            pw, pp, pa = self._prev
-            dt = now - pw
-            if dt >= 0.4:
-                pr = (pos - pp) / dt
-                healthy = 0.8 <= pr <= 1.25
-        self._prev = (now, pos, self.audio_fed)
-        # ffmpeg 按 HLS 分段突发交付音频，瞬时速率非 0 即数倍；用 5s 窗口平均
-        if self._rate_base is None:
-            self._rate_base = (now, self.audio_fed)
-        else:
-            bw, ba = self._rate_base
-            if now - bw >= 5.0:
-                self._audio_rate = (self.audio_fed - ba) / (now - bw)
-                self._rate_base = (now, self.audio_fed)
-        if self._audio_rate is not None:
-            healthy = healthy and 0.8 <= self._audio_rate <= 1.25
-        if not healthy or pos <= 0 or not (0 < ct - pos <= 600.0):
-            return None
-        return ct - self.audio_fed
-
-    def update_sync(self, manual_offset):
-        if self.args.local or self.cal_time is None:
-            return
-        est = self.sample_sync()
-        if est is None:
-            return
-        self.est_samples.append(est)
-        if len(self.est_samples) > 20:
-            self.est_samples.pop(0)
-        if len(self.est_samples) < 3:
-            return
-        med = sorted(self.est_samples)[len(self.est_samples) // 2]
-        bonus = max(0.0, 4.0 - (time.time() - self.cal_time))
-        target = med + 1.0 + bonus + manual_offset
-        if abs(target - self.offset) > 0.5:
-            self.set_offset(target)
-            now = self.mpv_time_now()
-            with self.lock:
-                for ev in self.events:
-                    if now is not None and ev[0] > now + 0.5:
-                        ev[0] = ev[4] + self.offset
-                        ev[1] = ev[5] + self.offset + 0.3
-            self.write_srt()
-
-    def set_offset(self, new_offset):
-        # 只影响后续新字幕；已写入的字幕绝不移动，避免反复横跳
-        self.offset = new_offset
+            else:
+                print(f"[fill-skip] 无匹配 raw={raw_start:.2f}", flush=True)
 
     def run(self):
         args = self.args
-        if args.local:
-            media = str(Path(args.local).resolve())
-            audio_input = ["-re", "-i", media]
-            mpv_media = media
-        else:
-            print("解析直播流地址...", flush=True)
-            audio_url = subprocess.run(
-                ["yt-dlp", "-f", "ba/b", "-g", args.url],
-                capture_output=True, text=True, check=True,
-            ).stdout.strip().splitlines()[-1]
-            audio_input = ["-live_start_index", "-1", "-i", audio_url]
-            mpv_media = args.url
-
         if Path(SOCK_PATH).exists():
             os.unlink(SOCK_PATH)
         SRT_PATH.parent.mkdir(exist_ok=True)
@@ -582,7 +505,7 @@ class Pipeline:
         mpv_cmd = [
             "mpv", "--input-ipc-server=" + SOCK_PATH,
             "--pause", "--cache=yes", "--demuxer-max-bytes=200MiB",
-            "--cache-secs=30", "--demuxer-readahead-secs=30",
+            "--cache-secs=60", "--demuxer-readahead-secs=60",
             "--force-window=immediate", "--sub-auto=no", "--no-osc",
             "--keep-open=always", "--sid=no",
             "--sub-font=Noto Sans CJK SC", "--sub-font-size=44",
@@ -590,39 +513,73 @@ class Pipeline:
         ]
         if args.headless:
             mpv_cmd += ["--vo=null", "--ao=null", "--no-terminal"]
-        if not args.local:
-            mpv_cmd.append(f"--ytdl-raw-options=format=bv*[height<={args.height}]+ba/b")
-        mpv_cmd.append(mpv_media)
 
-        ffmpeg_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning",
-            *audio_input,
-            "-vn", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1",
-        ]
-        print(f"启动 mpv（暂停缓冲 {args.delay}s）...", flush=True)
         self.mpv_log = open(ROOT / "assets" / "mpv.log", "w")
-        mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
         self.ff_log = open(ROOT / "assets" / "ffmpeg.log", "w")
-        ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=self.ff_log)
+        fifo_av = fifo_pcm = None
+
+        if args.local:
+            media = str(Path(args.local).resolve())
+            ffmpeg_cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin",
+                "-re", "-i", media,
+                "-vn", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1",
+            ]
+            ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=self.ff_log)
+            mpv_cmd.append(media)
+            mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
+        else:
+            print("解析直播流地址...", flush=True)
+            urls = subprocess.run(
+                [YTDLP, *YTDLP_EXTRA, "-f", f"bv*[height<={args.height}]+ba/b", "-g", args.url],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip().splitlines()
+            fifo_av = str(ROOT / "assets" / "av.mkv")
+            fifo_pcm = str(ROOT / "assets" / "pcm.pipe")
+            for f in (fifo_av, fifo_pcm):
+                if Path(f).exists():
+                    os.unlink(f)
+                os.mkfifo(f)
+            inputs = []
+            for u in urls:
+                inputs += ["-live_start_index", "-1", "-i", u]
+            vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
+            # 单读取者：视频+音频 remux 进 matroska 管道给 mpv，
+            # 同一路音频同时解成 PCM 给 ASR。两条输出共享原点，offset 恒 0。
+            ffmpeg_cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+                *inputs,
+                "-map", f"{vi}:v", "-c:v", "copy",
+                "-map", f"{ai}:a", "-c:a", "aac", "-b:a", "128k",
+                "-f", "matroska", "-flush_packets", "1", fifo_av,
+                "-map", f"{ai}:a", "-af", "aresample=async=1000:first_pts=0",
+                "-f", "s16le", "-ar", "16000", "-ac", "1", fifo_pcm,
+            ]
+            ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=self.ff_log)
+            mpv_cmd.append(fifo_av)
+            mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
+
+        self.offset = 0.0 if args.local else args.offset
+        self.p0, self.t1 = 0.0, time.time()
 
         self.ipc.connect()
         threading.Thread(target=self.translator.warmup, daemon=True).start()
-        threading.Thread(target=self.audio_reader, args=(ff_proc,), daemon=True).start()
+        threading.Thread(target=self.audio_reader, args=(ff_proc, fifo_pcm), daemon=True).start()
         threading.Thread(target=self.asr_worker, daemon=True).start()
         threading.Thread(target=self.mt_worker, daemon=True).start()
 
-        if args.local:
-            self.p0, self.t1 = 0.0, time.time()
-            self.offset = 0.0
-            self.calibrated = True
-        else:
-            while self.t0 is None:
-                time.sleep(0.1)
-            self.p0, self.t1 = 0.0, time.time()
-            self.offset = args.offset
-            self.calibrated = False
+        while self.t0 is None:
+            if ff_proc.poll() is not None:
+                print("!! ffmpeg 启动失败，见 assets/ffmpeg.log", flush=True)
+                mpv_proc.terminate()
+                return
+            if mpv_proc.poll() is not None:
+                print(f"!! mpv 启动失败 code={mpv_proc.returncode}，见 assets/mpv.log", flush=True)
+                ff_proc.kill()
+                return
+            time.sleep(0.1)
 
-        wait = max(0.0, (self.t0 or time.time()) + args.delay - time.time())
+        wait = max(0.0, self.t0 + args.delay - time.time())
         deadline = time.time() + wait
         while time.time() < deadline:
             if mpv_proc.poll() is not None:
@@ -639,70 +596,31 @@ class Pipeline:
             return
         self.unpaused = True
         self.t1 = time.time()
-        if not args.local:
-            try:
-                self.ipc.cmd("show-text", "字幕校准中，请稍候…", 15000)
-            except Exception:
-                pass
         print(f"▶ 开始播放（落后直播约 {args.delay}s）", flush=True)
 
         try:
             start_wall = time.time()
             last_dbg = 0.0
-            last_sync = 0.0
             while not self.finished.is_set() and mpv_proc.poll() is None:
                 if args.duration and time.time() - start_wall > args.duration:
                     print(f"⏹ 达到测试时长 {args.duration}s，停止", flush=True)
                     break
-                if self.unpaused and not self.calibrated:
-                    if self.cal_start is None:
-                        self.cal_start = time.time()
-                    est = self.sample_sync()
-                    if est is not None:
-                        self.est_samples.append(est)
-                    if len(self.est_samples) >= 3 or time.time() - self.cal_start > 30:
-                        if self.est_samples:
-                            med = sorted(self.est_samples)[len(self.est_samples) // 2]
-                            self.set_offset(med + 1.0 + args.offset)
-                        else:
-                            pos = self.ipc.get("time-pos")
-                            ct = self.ipc.get("demuxer-cache-time")
-                            if pos is not None and ct is not None and float(ct) > float(pos):
-                                self.set_offset(float(ct) - self.audio_fed + 1.0 + args.offset)
-                            else:
-                                self.set_offset((pos or 0) - self.audio_fed + args.delay + args.offset)
-                        self.calibrated = True
-                        self.cal_time = time.time()
-                        with self.lock:
-                            for ev in self.events:
-                                ev[0] = ev[4] + self.offset
-                                ev[1] = ev[5] + self.offset + 0.3
-                        self.write_srt()
-                        print(f"同步校准: offset={self.offset:.2f} samples={len(self.est_samples)}", flush=True)
-                        try:
-                            self.ipc.cmd("show-text", "字幕校准完成", 3000)
-                        except Exception:
-                            pass
-                if self.unpaused and self.calibrated and time.time() - last_sync > 2:
-                    last_sync = time.time()
-                    self.update_sync(args.offset)
                 if self.unpaused and time.time() - last_dbg > 15:
                     last_dbg = time.time()
                     pos = self.ipc.get("time-pos")
-                    ct = self.ipc.get("demuxer-cache-time")
                     print(
-                        f"[sync] mpv_pos={pos} cache={ct} audio_fed={self.audio_fed:.1f} "
-                        f"offset={self.offset:.2f}",
+                        f"[sync] mpv_pos={pos} audio_fed={self.audio_fed:.1f} offset={self.offset:.2f}",
                         flush=True,
                     )
+                if ff_proc.poll() is not None:
+                    print(f"[exit] ffmpeg 退出 code={ff_proc.returncode}", flush=True)
+                    break
                 time.sleep(0.5)
-            # 窗口被提前关闭时，给管线最多 15s 收尾，保证统计和字幕完整
             if mpv_proc.poll() is not None:
                 print(f"[exit] mpv 退出 code={mpv_proc.returncode}", flush=True)
                 self.finished.wait(timeout=15)
             else:
                 print("[exit] 管线完成", flush=True)
-            # 管线完成后等播放追上进度（延迟播放比管线慢 delay 秒）
             deadline = time.time() + args.delay + 30
             while mpv_proc.poll() is None and time.time() < deadline:
                 if self.ipc.get("eof-reached"):
@@ -714,6 +632,9 @@ class Pipeline:
         finally:
             ff_proc.kill()
             mpv_proc.terminate()
+            for f in (fifo_av, fifo_pcm):
+                if f and Path(f).exists():
+                    os.unlink(f)
             s = self.stats
             n = max(1, s["segments"])
             print(
@@ -732,7 +653,7 @@ def main():
     ap.add_argument("--max-speech", type=float, default=6.0, help="VAD 强制分段上限(秒)")
     ap.add_argument("--offset", type=float, default=0.0, help="手动字幕时间偏移(秒)")
     ap.add_argument("--model", default="deepseek-flash")
-    ap.add_argument("--batch-wait", type=float, default=3.0, help="攒批等待秒数")
+    ap.add_argument("--batch-wait", type=float, default=0.8, help="攒批等待秒数")
     ap.add_argument("--batch-size", type=int, default=3, help="单次请求最多合并句数")
     ap.add_argument("--headless", action="store_true", help="无窗口模式（自动测试用）")
     ap.add_argument("--duration", type=float, default=0, help="测试时长上限(秒)，0=不限")
