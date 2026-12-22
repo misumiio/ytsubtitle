@@ -537,19 +537,32 @@ class Pipeline:
             mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
         else:
             print("解析直播流地址...", flush=True)
-            urls = subprocess.run(
-                [YTDLP, *YTDLP_EXTRA, "-f", f"bv*[height<={args.height}]+ba/b", "-g", args.url],
-                capture_output=True, text=True, check=True,
-            ).stdout.strip().splitlines()
+            if "bilibili.com" in args.url:
+                info = json.loads(subprocess.run(
+                    [YTDLP, *YTDLP_EXTRA, "-J", args.url],
+                    capture_output=True, text=True, check=True,
+                ).stdout)
+                fmts = info["formats"]
+                m3u8 = [f for f in fmts if "m3u8" in (f.get("protocol") or "")]
+                fmt = (m3u8 or fmts)[0]
+                urls = [fmt["url"]]
+                hdrs = fmt.get("http_headers") or {}
+                header_str = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+                inputs = ["-headers", header_str, "-i", fmt["url"]]
+            else:
+                urls = subprocess.run(
+                    [YTDLP, *YTDLP_EXTRA, "-f", f"bv*[height<={args.height}]+ba/b", "-g", args.url],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip().splitlines()
+                inputs = []
+                for u in urls:
+                    inputs += ["-i", u]
             fifo_av = f"/tmp/ytsub-av-{os.getpid()}.mkv"
             fifo_pcm = f"/tmp/ytsub-pcm-{os.getpid()}.pipe"
             for f in (fifo_av, fifo_pcm):
                 if Path(f).exists():
                     os.unlink(f)
                 os.mkfifo(f)
-            inputs = []
-            for u in urls:
-                inputs += ["-live_start_index", "-1", "-i", u]
             vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
             # 单读取者：视频+音频 remux 进 matroska 管道给 mpv，
             # 同一路音频同时解成 PCM 给 ASR。两条输出共享原点，offset 恒 0。
