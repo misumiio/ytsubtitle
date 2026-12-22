@@ -40,10 +40,32 @@ curl -sL -o assets/silero_vad.onnx \
 
 ## ASR 模型
 
-默认复用 [fcitx5-vinput](https://github.com/xifan2333/fcitx5-vinput) 已下载的 Qwen3-ASR 0.6B INT8：
-`~/.local/share/vinput/models/sherpa-onnx/qwen3-asr-0.6b-int8`（含 conv_frontend / encoder / decoder / tokenizer）。
+使用 **Qwen3-ASR 0.6B INT8**（sherpa-onnx 格式，约 870MB，含日语/中文/英语等多语种）。
 
-未安装 vinput 时，手动下载 sherpa-onnx 格式的 Qwen3-ASR 模型（如 [ModelScope 镜像](https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/files)），解压后在配置中把 `asr_model_dir` 指向该目录即可更换任意 sherpa-onnx Qwen3-ASR 模型。
+**默认路径**（配置 `asr_model_dir` 留空时自动探测，复用 fcitx5-vinput 已下载的模型）：
+
+```
+~/.local/share/vinput/models/sherpa-onnx/qwen3-asr-0.6b-int8/
+├── conv_frontend.onnx
+├── encoder.int8.onnx
+├── decoder.int8.onnx
+└── tokenizer/          # vocab.json / merges.txt / tokenizer_config.json
+```
+
+验证当前实际使用的模型目录：
+
+```bash
+.venv/bin/python -c "from test_asr import MODEL_DIR; print(MODEL_DIR)"
+```
+
+**更换模型**：GUI 设置对话框「ASR 模型目录」浏览选择，或直接编辑配置文件 `asr_model_dir` 字段指向任意 sherpa-onnx 格式 Qwen3-ASR 模型目录（含上述四个组件）。
+
+**未安装 vinput 时获取模型**：
+- ModelScope 镜像（国内快）：https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/files
+- 导出脚本与说明：https://github.com/Wasser1462/Qwen3-ASR-onnx
+- 官方模型：https://github.com/QwenLM/Qwen3-ASR
+
+下载解压后把 `asr_model_dir` 指向该目录即可。打包分发时模型可随懒人包携带（见文末打包哲学）。
 
 ## 配置系统（人类与 AI 共用同一份文件）
 
