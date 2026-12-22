@@ -458,6 +458,7 @@ class Pipeline:
                 vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
                 ffmpeg_cmd = [
                     "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+                    "-re",
                     *inputs,
                     "-map", f"{vi}:v", "-c:v", "copy",
                     "-map", f"{ai}:a", "-c:a", "aac", "-b:a", "128k",
