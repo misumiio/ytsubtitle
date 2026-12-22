@@ -38,6 +38,12 @@ class TcpBridge:
         s.listen(1)
         return s
 
+    def accept_av(self, timeout=120):
+        self._av_listener.settimeout(timeout)
+        conn, _ = self._av_listener.accept()
+        self._av_conn = conn
+        return conn
+
     def accept_pcm(self, timeout=120):
         self._pcm_listener.settimeout(timeout)
         conn, _ = self._pcm_listener.accept()

@@ -83,6 +83,18 @@ CLI 参数（`--delay` 等）临时覆盖配置，不写回文件。首次运行
 
 ## 运行
 
+### GUI（推荐）
+
+```bash
+./ytsub_gui.py
+```
+
+粘贴直播 URL → 开始。视频嵌入界面内（libmpv 渲染），支持全屏（按钮或 ESC 退出）、
+设置对话框（API/模型/延迟/清晰度）、状态栏（播放位置/句数/迟到/ASR/翻译耗时）、日志面板。
+URL 栏填本地文件路径即播放本地视频。
+
+### CLI
+
 ```bash
 ./ytsub.py 'https://www.youtube.com/watch?v=XXXX'     # YouTube 直播
 ./ytsub.py 'https://live.bilibili.com/XXXXX'          # B站直播
@@ -107,8 +119,8 @@ CLI 参数（`--delay` 等）临时覆盖配置，不写回文件。首次运行
 ## 路线图
 
 - [x] CLI 稳定版（单读取者 TCP 桥接架构，YouTube/B站直播）
-- [ ] P0 配置系统多平台化（已完成）+ core 包重构
-- [ ] P1 PySide6 GUI：libmpv 渲染 API 嵌入播放（支持全屏）、URL 栏、设置对话框、状态栏（ASR/翻译延迟、迟到统计）
+- [x] P0 配置系统多平台化 + core 包重构
+- [x] P1 PySide6 GUI：libmpv 渲染 API 嵌入播放（全屏）、URL 栏、设置对话框、状态栏、日志面板
 - [ ] P2 首次运行向导、错误提示、完善文档
 - [ ] P3 弹幕侧栏（B站弹幕 / YouTube live chat，只显示不翻译）
 

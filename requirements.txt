@@ -5,3 +5,4 @@ sherpa-onnx-core==2.0.4
 soundfile==0.14.0
 soxr==1.2.0
 yt-dlp>=2026.12.12
+PySide6>=6.12
