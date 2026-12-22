@@ -39,7 +39,7 @@ class SettingsDialog(QDialog):
         self.delay = QDoubleSpinBox()
         self.delay.setRange(3.0, 60.0)
         self.delay.setSingleStep(0.5)
-        self.delay.setValue(cfg.get("delay", 8.5))
+        self.delay.setValue(cfg.get("delay", 5.0))
         form.addRow("延迟缓冲(秒)", self.delay)
 
         self.height = QSpinBox()

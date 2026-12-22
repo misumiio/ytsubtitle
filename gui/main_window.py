@@ -37,7 +37,6 @@ class MainWindow(QMainWindow):
         lay = self.central_lay
 
         self.top_bar = QWidget()
-        self.top_bar.setStyleSheet("background-color: palette(window);")
         bar = QHBoxLayout(self.top_bar)
         bar.setContentsMargins(0, 0, 0, 0)
         self.url_edit = QLineEdit()

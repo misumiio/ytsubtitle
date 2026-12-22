@@ -340,10 +340,12 @@ class Pipeline:
                 text = text.split("<asr_text>")[-1].strip()
             text = re.sub(r"^language\s+\S+\s*", "", text).strip()
             if not text:
+                self.log("[drop] ASR 空结果")
                 continue
             has_kana = re.search(r"[぀-ヿ]", text)
             has_cjk = re.search(r"[一-鿿]", text)
             if not has_kana and has_cjk and len(text) > 4:
+                self.log(f"[drop] 疑似中文误识别: {text}")
                 continue
             end = start + len(samples) / 16000
             self.stats["asr"] += elapsed
@@ -397,6 +399,7 @@ class Pipeline:
             for (start, end, text), zh in zip(batch, zhs):
                 if not zh:
                     zh = text
+                self.log(f"  [{start:6.2f}-{end:6.2f}] {zh}")
                 self.fill_translation(start, zh)
             self.write_srt()
         self.finished.set()
