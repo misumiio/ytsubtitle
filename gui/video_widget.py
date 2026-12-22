@@ -9,6 +9,7 @@ from core.libmpv import MpvCore
 
 class VideoWidget(QOpenGLWidget):
     frameReady = Signal()
+    doubleClicked = Signal()
 
     def __init__(self, mpv: MpvCore, parent=None):
         super().__init__(parent)
@@ -49,3 +50,7 @@ class VideoWidget(QOpenGLWidget):
     def moveEvent(self, e):
         super().moveEvent(e)
         self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        self.doubleClicked.emit()
+        super().mouseDoubleClickEvent(e)

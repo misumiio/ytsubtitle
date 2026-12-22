@@ -59,6 +59,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.top_bar)
 
         self.video = VideoWidget(self.mpv)
+        self.video.doubleClicked.connect(self._exit_fullscreen)
         lay.addWidget(self.video, 1)
 
         self.log_panel = QPlainTextEdit()
@@ -113,6 +114,7 @@ class MainWindow(QMainWindow):
             delay=cfg["delay"], max_speech=cfg["max_speech"], offset=0.0,
             model=cfg["model"], batch_wait=cfg["batch_wait"], batch_size=cfg["batch_size"],
             headless=False, duration=0, height=cfg["height"], stall=False, raw=False,
+            sub_mode=cfg.get("sub_mode", "bilingual"),
         )
 
     def start(self):
@@ -140,13 +142,31 @@ class MainWindow(QMainWindow):
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
-            self.showNormal()
+            self._exit_fullscreen()
         else:
-            self.showFullScreen()
+            self._enter_fullscreen()
+
+    def _enter_fullscreen(self):
+        self.top_bar.hide()
+        self.statusBar().hide()
+        self.log_panel.hide()
+        self.central_lay.setContentsMargins(0, 0, 0, 0)
+        self.showFullScreen()
+
+    def _exit_fullscreen(self):
+        if not self.isFullScreen():
+            return
+        self.showNormal()
+        self.top_bar.show()
+        self.statusBar().show()
+        self.central_lay.setContentsMargins(6, 6, 6, 6)
+        self.log_panel.setVisible(self.log_btn.isChecked())
 
     def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Escape and self.isFullScreen():
-            self.showNormal()
+        if e.key() == Qt.Key_F:
+            self.toggle_fullscreen()
+        elif e.key() == Qt.Key_Escape and self.isFullScreen():
+            self._exit_fullscreen()
         else:
             super().keyPressEvent(e)
 

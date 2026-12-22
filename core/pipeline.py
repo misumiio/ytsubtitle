@@ -214,15 +214,22 @@ class Pipeline:
             pass
 
     def write_srt(self):
+        mode = getattr(self.args, "sub_mode", "bilingual")
         with self.lock:
             lines = []
-            for i, ev in enumerate(sorted(self.events, key=lambda e: e[0]), 1):
+            idx = 0
+            for ev in sorted(self.events, key=lambda e: e[0]):
                 start, end, zh, jp = ev[0], ev[1], ev[2], ev[3]
-                if zh:
-                    body = f"{zh}\n{{\\fs30\\c&HBBBBBB&}}{jp}"
-                else:
+                if mode == "original":
                     body = jp
-                lines.append(f"{i}\n{srt_ts(start)} --> {srt_ts(end)}\n{body}\n\n")
+                elif mode == "translation":
+                    if not zh:
+                        continue
+                    body = zh
+                else:
+                    body = f"{zh}\n{{\\fs30\\c&HBBBBBB&}}{jp}" if zh else jp
+                idx += 1
+                lines.append(f"{idx}\n{srt_ts(start)} --> {srt_ts(end)}\n{body}\n\n")
             tmp = SRT_PATH.with_suffix(".tmp")
             tmp.write_text("".join(lines))
             tmp.replace(SRT_PATH)

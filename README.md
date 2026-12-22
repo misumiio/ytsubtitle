@@ -63,11 +63,12 @@ curl -sL -o assets/silero_vad.onnx \
 | `api_key` | `""` | API token。**仅存于此文件**（POSIX 权限 0600），绝不进日志或分发包 |
 | `model` | `deepseek-flash` | 翻译模型名 |
 | `asr_model_dir` | `""` | sherpa-onnx ASR 模型目录；空=自动探测 vinput 默认路径 |
-| `delay` | `5.0` | 人为延迟秒数（缓冲 ASR+翻译；连续长句可能超出预算而补显） |
+| `delay` | `8.0` | 人为延迟秒数（缓冲 ASR+翻译；需覆盖"句长+处理"，否则长句补显） |
 | `height` | `720` | 视频分辨率上限（弱网建议 360/240；B站直播仅原画，此值不生效） |
 | `max_speech` | `6.0` | VAD 强制分段上限（秒） |
 | `batch_wait` | `0.8` | 翻译攒批等待（秒）；注意 API 的 RPM 限制 |
 | `batch_size` | `3` | 单次翻译请求最多合并句数 |
+| `sub_mode` | `bilingual` | 字幕模式：`bilingual` 双语 / `original` 仅原文 / `translation` 仅翻译 |
 
 CLI 参数（`--delay` 等）临时覆盖配置，不写回文件。首次运行若本机存在 pi 配置（`~/.pi/agent/models.json` 的 ustc provider），会**一次性自动迁移** API 设置到本配置文件，此后完全自有、不再依赖 pi。
 
@@ -89,8 +90,10 @@ CLI 参数（`--delay` 等）临时覆盖配置，不写回文件。首次运行
 ./ytsub_gui.py
 ```
 
-粘贴直播 URL → 开始。视频嵌入界面内（libmpv 渲染），支持全屏（按钮或 ESC 退出）、
-设置对话框（API/模型/延迟/清晰度）、状态栏（播放位置/句数/迟到/ASR/翻译耗时）、日志面板。
+粘贴直播 URL → 开始。视频嵌入界面内（libmpv 渲染）。
+全屏：`F` 或全屏按钮进入（隐藏所有控件、纯黑铺满）；`F` / `ESC` / 鼠标双击退出。
+设置对话框：API/模型/延迟/清晰度/字幕模式（原文/双语/仅翻译）。
+状态栏（播放位置/句数/迟到/ASR/翻译耗时）、日志面板。
 URL 栏填本地文件路径即播放本地视频。
 
 ### CLI

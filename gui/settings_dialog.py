@@ -1,7 +1,7 @@
 """设置对话框：编辑与 CLI 共用的同一份配置文件。"""
 
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLineEdit, QPushButton, QSpinBox,
 )
 
@@ -39,8 +39,16 @@ class SettingsDialog(QDialog):
         self.delay = QDoubleSpinBox()
         self.delay.setRange(3.0, 60.0)
         self.delay.setSingleStep(0.5)
-        self.delay.setValue(cfg.get("delay", 5.0))
+        self.delay.setValue(cfg.get("delay", 8.0))
         form.addRow("延迟缓冲(秒)", self.delay)
+
+        self.sub_mode = QComboBox()
+        self.sub_mode.addItem("双语（中文+原文）", "bilingual")
+        self.sub_mode.addItem("仅原文", "original")
+        self.sub_mode.addItem("仅翻译", "translation")
+        idx = self.sub_mode.findData(cfg.get("sub_mode", "bilingual"))
+        self.sub_mode.setCurrentIndex(max(0, idx))
+        form.addRow("字幕模式", self.sub_mode)
 
         self.height = QSpinBox()
         self.height.setRange(144, 2160)
@@ -82,6 +90,7 @@ class SettingsDialog(QDialog):
             "model": self.model.text().strip(),
             "asr_model_dir": self.asr_dir.text().strip(),
             "delay": self.delay.value(),
+            "sub_mode": self.sub_mode.currentData(),
             "height": self.height.value(),
             "max_speech": self.max_speech.value(),
             "batch_wait": self.batch_wait.value(),

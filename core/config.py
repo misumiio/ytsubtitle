@@ -21,11 +21,12 @@ DEFAULTS = {
     "api_key": "",
     "model": "deepseek-flash",
     "asr_model_dir": "",
-    "delay": 5.0,
+    "delay": 8.0,
     "height": 720,
     "max_speech": 6.0,
     "batch_wait": 0.8,
     "batch_size": 3,
+    "sub_mode": "bilingual",
 }
 
 

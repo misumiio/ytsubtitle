@@ -34,6 +34,8 @@ def build_args(argv=None):
     ap.add_argument("--height", type=int, default=None, help="视频分辨率上限")
     ap.add_argument("--stall", action="store_true", help="允许暂停视频等翻译（默认不允许）")
     ap.add_argument("--raw", action="store_true", help="只显示原文字幕，不翻译（同步调试用）")
+    ap.add_argument("--sub-mode", choices=["original", "bilingual", "translation"], default=None,
+                    help="字幕模式：原文/双语/仅翻译")
     ap.add_argument("--show-config", action="store_true", help="打印配置文件路径与当前配置后退出")
     args = ap.parse_args(argv)
     cfg = config.load()
@@ -44,7 +46,7 @@ def build_args(argv=None):
         print(f"配置文件: {config.config_path()}")
         print(json.dumps(safe, ensure_ascii=False, indent=2))
         return None
-    for key in ("delay", "max_speech", "model", "batch_wait", "batch_size", "height"):
+    for key in ("delay", "max_speech", "model", "batch_wait", "batch_size", "height", "sub_mode"):
         if getattr(args, key) is None:
             setattr(args, key, cfg[key])
     if not args.url and not args.local:
