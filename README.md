@@ -60,10 +60,18 @@ curl -sL -o assets/silero_vad.onnx \
 
 **更换模型**：GUI 设置对话框「ASR 模型目录」浏览选择，或直接编辑配置文件 `asr_model_dir` 字段指向任意 sherpa-onnx 格式 Qwen3-ASR 模型目录（含上述四个组件）。
 
-**未安装 vinput 时获取模型**：
-- ModelScope 镜像（国内快）：https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/files
-- 导出脚本与说明：https://github.com/Wasser1462/Qwen3-ASR-onnx
-- 官方模型：https://github.com/QwenLM/Qwen3-ASR
+**未安装 vinput 时获取模型**（任选其一，内容等价）：
+
+1. **sherpa-onnx 官方 GitHub Releases**（已验证可下载）：
+   ```bash
+   wget https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2
+   tar xjf sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2
+   ```
+   解压目录即含 conv_frontend.onnx / encoder.int8.onnx / decoder.int8.onnx / tokenizer。
+2. **ModelScope 镜像**（国内快，本机这份文件的直接来源）：
+   https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/files
+3. **自行导出**（脚本仓库，不含权重）：https://github.com/Wasser1462/Qwen3-ASR-onnx
+   （`bash run.sh` 从官方 https://github.com/QwenLM/Qwen3-ASR 导出 ONNX）
 
 下载解压后把 `asr_model_dir` 指向该目录即可。打包分发时模型可随懒人包携带（见文末打包哲学）。
 
