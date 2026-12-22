@@ -31,10 +31,15 @@ class MainWindow(QMainWindow):
         self.thread = None
 
         central = QWidget()
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(6, 6, 6, 6)
+        central.setStyleSheet("background-color: black;")
+        self.central_lay = QVBoxLayout(central)
+        self.central_lay.setContentsMargins(6, 6, 6, 6)
+        lay = self.central_lay
 
-        bar = QHBoxLayout()
+        self.top_bar = QWidget()
+        self.top_bar.setStyleSheet("background-color: palette(window);")
+        bar = QHBoxLayout(self.top_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("粘贴 YouTube / Bilibili 直播 URL，回车或点开始")
         self.url_edit.returnPressed.connect(self.start)
@@ -52,7 +57,7 @@ class MainWindow(QMainWindow):
         self.log_btn.toggled.connect(self._toggle_log)
         for w in (self.url_edit, self.start_btn, self.stop_btn, self.full_btn, self.settings_btn, self.log_btn):
             bar.addWidget(w)
-        lay.addLayout(bar)
+        lay.addWidget(self.top_bar)
 
         self.video = VideoWidget(self.mpv)
         lay.addWidget(self.video, 1)

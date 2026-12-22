@@ -14,6 +14,8 @@ class VideoWidget(QOpenGLWidget):
         super().__init__(parent)
         self.mpv = mpv
         self.setMinimumSize(320, 180)
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.frameReady.connect(self.update, Qt.QueuedConnection)
 
     def initializeGL(self):
@@ -29,9 +31,21 @@ class VideoWidget(QOpenGLWidget):
         self.mpv.set_update_callback(lambda _ctx: self.frameReady.emit())
 
     def paintGL(self):
+        ctx = QOpenGLContext.currentContext()
+        f = ctx.functions()
+        f.glClearColor(0.0, 0.0, 0.0, 1.0)
+        f.glClear(0x4000)  # GL_COLOR_BUFFER_BIT
         dpr = self.devicePixelRatioF()
         self.mpv.render(
             self.defaultFramebufferObject(),
             int(self.width() * dpr),
             int(self.height() * dpr),
         )
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.update()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self.update()

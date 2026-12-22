@@ -4,12 +4,17 @@
 
 import sys
 
+from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
 from gui.main_window import MainWindow
 
 
 def main():
+    fmt = QSurfaceFormat()
+    fmt.setAlphaBufferSize(0)
+    fmt.setSwapBehavior(QSurfaceFormat.DoubleBuffer)
+    QSurfaceFormat.setDefaultFormat(fmt)
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()

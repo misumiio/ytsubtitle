@@ -167,9 +167,6 @@ class MpvCore:
             return self._render(fbo, w, h)
 
     def _render(self, fbo, w, h):
-        flags = _lib.mpv_render_context_update(self._render_ctx)
-        if not (flags & MPV_RENDER_UPDATE_FRAME):
-            return False
         gl_fbo = mpv_opengl_fbo(fbo, w, h, 0)
         flip = ctypes.c_int(1)
         params = (mpv_render_param * 3)(
