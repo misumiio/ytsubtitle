@@ -86,6 +86,7 @@ class MpvCore:
             "demuxer-max-bytes": "200MiB",
             "cache-secs": "60",
             "demuxer-readahead-secs": "60",
+            "hwdec": "vaapi",
             "sub-font": "Noto Sans CJK SC",
             "sub-font-size": "44",
             "sub-pos": "92",

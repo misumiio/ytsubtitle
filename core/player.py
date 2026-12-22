@@ -76,6 +76,7 @@ class ExternalPlayer:
             "mpv", "--input-ipc-server=" + SOCK_PATH,
             "--pause", "--cache=yes", "--demuxer-max-bytes=200MiB",
             "--cache-secs=60", "--demuxer-readahead-secs=60",
+            "--hwdec=vaapi",
             "--force-window=immediate", "--sub-auto=no", "--no-osc",
             "--keep-open=always", "--sid=no",
             "--sub-font=Noto Sans CJK SC", "--sub-font-size=44",
