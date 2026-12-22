@@ -62,7 +62,11 @@ _lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
 
 
 def _b(s):
-    return s.encode() if isinstance(s, str) else s
+    if isinstance(s, str):
+        return s.encode()
+    if isinstance(s, (int, float)):
+        return str(s).encode()
+    return s
 
 
 class MpvCore:
@@ -86,7 +90,7 @@ class MpvCore:
             "demuxer-max-bytes": "200MiB",
             "cache-secs": "60",
             "demuxer-readahead-secs": "60",
-            "hwdec": "vaapi",
+            "hwdec": "auto",
             "sub-font": "Noto Sans CJK SC",
             "sub-font-size": "44",
             "sub-pos": "92",

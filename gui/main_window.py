@@ -19,6 +19,7 @@ from gui.video_widget import VideoWidget
 
 class MainWindow(QMainWindow):
     logSignal = Signal(str)
+    logSignalStatus = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -72,6 +73,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
         self.logSignal.connect(self.log_panel.appendPlainText)
+        self.logSignalStatus.connect(self.statusBar().showMessage)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._update_status)
@@ -79,7 +81,10 @@ class MainWindow(QMainWindow):
         self._show_status("就绪。粘贴直播 URL 后点开始。")
 
     def _log(self, msg):
-        self.logSignal.emit(str(msg))
+        s = str(msg)
+        self.logSignal.emit(s)
+        if s and not s.startswith(("[ASR", "[MT", "  [", "[drop]", "[sync]")):
+            self.logSignalStatus.emit(s[:110])
 
     def _toggle_log(self, on):
         self.log_panel.setVisible(on)
@@ -94,13 +99,15 @@ class MainWindow(QMainWindow):
         s = p.stats
         n = max(1, s["segments"])
         pos = p.player.time_pos()
+        cd = p.player.cache_duration() if hasattr(p.player, "cache_duration") else None
         pos_s = f"{pos:.0f}s" if pos is not None else "-"
+        cd_s = f"{cd:.0f}s" if isinstance(cd, (int, float)) else "-"
         self._show_status(
-            f"播放 {pos_s} | {s['segments']} 句 | 迟到 {s['late']} | "
+            f"播放 {pos_s} | 缓存 {cd_s} | {s['segments']} 句 | 迟到 {s['late']} | "
             f"ASR {s['asr']/n:.2f}s | 翻译 {s['mt']/n:.2f}s"
             + (f" | 错误: {p.error}" if p.error else "")
         )
-        if p.finished.is_set() and self.thread and not self.thread.is_alive():
+        if self.thread and not self.thread.is_alive():
             self.start_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
 
@@ -129,11 +136,13 @@ class MainWindow(QMainWindow):
             return
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self._show_status("解析直播流并启动中…")
         self.thread = threading.Thread(target=self.pipeline.run, daemon=True)
         self.thread.start()
 
     def stop(self):
-        if self.pipeline:
+        if self.pipeline and self.thread and self.thread.is_alive():
+            self._show_status("正在停止…")
             self.pipeline.request_stop()
         self.stop_btn.setEnabled(False)
 

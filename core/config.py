@@ -27,6 +27,7 @@ DEFAULTS = {
     "batch_wait": 0.8,
     "batch_size": 3,
     "sub_mode": "bilingual",
+    "cookies_from_browser": "",
 }
 
 

@@ -76,7 +76,7 @@ class ExternalPlayer:
             "mpv", "--input-ipc-server=" + SOCK_PATH,
             "--pause", "--cache=yes", "--demuxer-max-bytes=200MiB",
             "--cache-secs=60", "--demuxer-readahead-secs=60",
-            "--hwdec=vaapi",
+            "--hwdec=auto",
             "--force-window=immediate", "--sub-auto=no", "--no-osc",
             "--keep-open=always", "--sid=no",
             "--sub-font=Noto Sans CJK SC", "--sub-font-size=44",
@@ -102,6 +102,9 @@ class ExternalPlayer:
     def time_pos(self):
         return self.ipc.get("time-pos")
 
+    def cache_duration(self):
+        return self.ipc.get("demuxer-cache-duration")
+
     def sub_add(self, path):
         self.ipc.cmd("sub-add", str(path), "select")
 
@@ -110,6 +113,18 @@ class ExternalPlayer:
 
     def show_text(self, text, ms):
         self.ipc.cmd("show-text", text, str(ms))
+
+    def osd_overlay(self, data):
+        try:
+            if data:
+                self.ipc.cmd("osd-overlay", 7, "ass-events", data, 1280, 720, 10)
+            else:
+                self.ipc.cmd("osd-overlay", 7, "none", "", 0, 0, 0)
+        except Exception:
+            pass
+
+    def clear_overlay(self):
+        self.osd_overlay(None)
 
     def eof_reached(self):
         return self.ipc.get("eof-reached")
@@ -154,6 +169,11 @@ class EmbeddedPlayer:
             return None
         return self.mpv.get("time-pos", 5)
 
+    def cache_duration(self):
+        if self._stopped:
+            return None
+        return self.mpv.get("demuxer-cache-duration", 5)
+
     def sub_add(self, path):
         if self._stopped:
             return
@@ -162,16 +182,36 @@ class EmbeddedPlayer:
         self._sub_id = self.mpv.get("current-tracks/sub/id", 4)
 
     def sub_reload(self):
-        # libmpv 的 sub-reload 与渲染上下文交互会崩溃；改用 remove+add 重挂轨道
+        # libmpv 的 sub-reload 与渲染上下文交互会崩溃；先挂新轨再删旧轨，避免中间出现无字幕帧
         if self._stopped or not self._sub_path:
             return
-        if self._sub_id is not None:
-            self.mpv.command("sub-remove", str(self._sub_id))
+        old_id = self._sub_id
         self.sub_add(self._sub_path)
+        if old_id is not None and old_id != self._sub_id:
+            self.mpv.command("sub-remove", str(old_id))
 
     def show_text(self, text, ms):
         if not self._stopped:
             self.mpv.command("show-text", text, str(ms))
+
+    def osd_overlay(self, data):
+        if self._stopped:
+            return
+        try:
+            if data:
+                self.mpv.command("osd-overlay", 7, "ass-events", data, 1280, 720, 10)
+            else:
+                self.mpv.command("osd-overlay", 7, "none", "", 0, 0, 0)
+        except Exception:
+            pass
+
+    def clear_overlay(self):
+        if self._stopped:
+            return
+        try:
+            self.mpv.command("osd-overlay", 7, "none", "", 0, 0, 0)
+        except Exception:
+            pass
 
     def eof_reached(self):
         if self._stopped:

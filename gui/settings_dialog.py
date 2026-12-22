@@ -59,6 +59,10 @@ class SettingsDialog(QDialog):
         self.max_speech = QDoubleSpinBox()
         self.max_speech.setRange(2.0, 20.0)
         self.max_speech.setValue(cfg.get("max_speech", 6.0))
+        self.cookies_browser = QLineEdit(cfg.get("cookies_from_browser", ""))
+        self.cookies_browser.setPlaceholderText("留空自动尝试；可填 firefox / chrome / chromium")
+        form.addRow("Cookies 浏览器", self.cookies_browser)
+
         form.addRow("分段上限(秒)", self.max_speech)
 
         self.batch_wait = QDoubleSpinBox()
@@ -93,6 +97,7 @@ class SettingsDialog(QDialog):
             "sub_mode": self.sub_mode.currentData(),
             "height": self.height.value(),
             "max_speech": self.max_speech.value(),
+            "cookies_from_browser": self.cookies_browser.text().strip(),
             "batch_wait": self.batch_wait.value(),
             "batch_size": self.batch_size.value(),
         })

@@ -12,13 +12,15 @@ from pathlib import Path
 import numpy as np
 
 from core import config
-from core.sources import resolve_live
+from core.hls_reader import HlsFeeder
+from core.sources import is_hls_url, resolve_live_detail
 from core.transport import TcpBridge
 from test_asr import build_recognizer
 from test_vad_asr import make_vad
 
 ROOT = Path(__file__).parent.parent
 SRT_PATH = ROOT / "assets" / "live.srt"
+_SRT_LOCK = threading.Lock()
 
 SYSTEM = (
     "你是直播字幕翻译。把用户给的外语字幕翻译成简体中文，口语化、简洁，"
@@ -179,9 +181,18 @@ class Pipeline:
         self.lock = threading.Lock()
         self.stats = {"segments": 0, "late": 0, "asr": 0.0, "mt": 0.0, "stalls": 0}
         self.error = None
+        self.feeder = None
+
+    def _wake_workers(self):
+        for q in (self.asr_queue, self.mt_queue):
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
 
     def request_stop(self):
         self.stop_event.set()
+        self._wake_workers()
         self.player.stop()
 
     def mpv_time_now(self):
@@ -213,34 +224,97 @@ class Pipeline:
         except Exception:
             pass
 
-    def write_srt(self):
+    def _event_body(self, ev):
         mode = getattr(self.args, "sub_mode", "bilingual")
-        with self.lock:
-            lines = []
-            idx = 0
-            for ev in sorted(self.events, key=lambda e: e[0]):
-                start, end, zh, jp = ev[0], ev[1], ev[2], ev[3]
-                if mode == "original":
-                    body = jp
-                elif mode == "translation":
-                    if not zh:
+        _, _, zh, jp = ev[0], ev[1], ev[2], ev[3]
+        if mode == "original":
+            return jp
+        if mode == "translation":
+            return zh or ""
+        return f"{zh}\n{{\\fs30\\c&HBBBBBB&}}{jp}" if zh else jp
+
+    def write_srt(self):
+        # 只写磁盘 SRT 供外部查看，不再触发 mpv 字幕轨 reload（reload 会触发 demuxer cascade seek 造成卡顿）
+        try:
+            with self.lock:
+                lines = []
+                idx = 0
+                for ev in sorted(self.events, key=lambda e: e[0]):
+                    body = self._event_body(ev)
+                    if not body:
                         continue
-                    body = zh
-                else:
-                    body = f"{zh}\n{{\\fs30\\c&HBBBBBB&}}{jp}" if zh else jp
-                idx += 1
-                lines.append(f"{idx}\n{srt_ts(start)} --> {srt_ts(end)}\n{body}\n\n")
-            tmp = SRT_PATH.with_suffix(".tmp")
-            tmp.write_text("".join(lines))
-            tmp.replace(SRT_PATH)
-            try:
-                if not self.sub_added:
-                    self.player.sub_add(SRT_PATH)
-                    self.sub_added = True
-                else:
-                    self.player.sub_reload()
-            except Exception:
-                pass
+                    idx += 1
+                    lines.append(f"{idx}\n{srt_ts(ev[0])} --> {srt_ts(ev[1])}\n{body}\n\n")
+                data = "".join(lines)
+            with _SRT_LOCK:
+                if self.stop_event.is_set():
+                    return
+                tmp = SRT_PATH.with_name(f".live-{os.getpid()}-{id(self):x}.tmp")
+                tmp.write_text(data)
+                tmp.replace(SRT_PATH)
+        except Exception as e:
+            now = time.time()
+            if now - getattr(self, "_last_srt_err", 0) > 30:
+                self._last_srt_err = now
+                self.log(f"!! 字幕文件写入异常（已忽略，不影响识别/播放）: {e}")
+
+    @staticmethod
+    def _ass_escape(s):
+        return s.replace("{", "｛").replace("}", "｝").replace("\n", "\\N")
+
+    @staticmethod
+    def _wrap_disp_width(text, max_units):
+        out = []
+        for para in text.splitlines() or [""]:
+            cur = []
+            units = 0
+            for ch in para:
+                u = 2 if ord(ch) > 0x2E7F else 1
+                if units + u > max_units and cur:
+                    out.append("".join(cur))
+                    cur = []
+                    units = 0
+                cur.append(ch)
+                units += u
+            if cur or not out:
+                out.append("".join(cur))
+        return out
+
+    def _osd_ass_text(self, ev):
+        mode = getattr(self.args, "sub_mode", "bilingual")
+        zh, jp = ev[2], ev[3]
+        prefix = "{\\an2\\pos(640,662)\\bord2\\shad1\\c&HFFFFFF&\\3c&H000000&\\fs44}"
+        small = "{\\fs30\\c&HBBBBBB&}"
+
+        def esc_lines(lines):
+            return "\\N".join(self._ass_escape(x) for x in lines)
+
+        if mode == "translation":
+            return prefix + esc_lines(self._wrap_disp_width(zh, 46)) if zh else ""
+        if mode == "original":
+            return prefix + esc_lines(self._wrap_disp_width(jp, 64))
+        if zh:
+            zh_txt = esc_lines(self._wrap_disp_width(zh, 46))
+            jp_txt = esc_lines(self._wrap_disp_width(jp, 66)[:2])
+            return f"{prefix}{zh_txt}\\N{small}{jp_txt}"
+        return prefix + esc_lines(self._wrap_disp_width(jp, 64))
+
+    def osd_loop(self):
+        last_shown = None
+        while not self.stop_event.is_set():
+            now = self.mpv_time_now() if self.unpaused else None
+            ass = ""
+            if now is not None:
+                with self.lock:
+                    for ev in self.events:
+                        if ev[0] <= now <= ev[1]:
+                            ass = self._osd_ass_text(ev)
+            if ass != last_shown and hasattr(self.player, "osd_overlay"):
+                self.player.osd_overlay(ass)
+                last_shown = ass
+            self.stop_event.wait(0.08)
+        if hasattr(self.player, "clear_overlay"):
+            self.player.clear_overlay()
 
     def audio_reader(self, proc, bridge):
         try:
@@ -250,7 +324,10 @@ class Pipeline:
                 stream.close()
         except Exception as e:
             self.log(f"!! 音频读取异常: {e}")
-            self.asr_queue.put(None)
+            try:
+                self.asr_queue.put_nowait(None)
+            except queue.Full:
+                pass
 
     def _audio_reader(self, stream):
         import wave
@@ -295,7 +372,10 @@ class Pipeline:
         vad.flush()
         self.drain_vad(vad, vad_base)
         cap.close()
-        self.asr_queue.put(None)
+        try:
+            self.asr_queue.put_nowait(None)
+        except queue.Full:
+            pass
 
     def drain_vad(self, vad, base):
         while not vad.empty():
@@ -323,14 +403,23 @@ class Pipeline:
             os.setpriority(os.PRIO_PROCESS, 0, 10)
         except OSError:
             pass
-        rec = build_recognizer()
-        warm = rec.create_stream()
-        warm.accept_waveform(16000, np.zeros(16000, dtype=np.float32))
-        rec.decode_stream(warm)
-        while True:
+        try:
+            rec = build_recognizer()
+            warm = rec.create_stream()
+            warm.accept_waveform(16000, np.zeros(16000, dtype=np.float32))
+            rec.decode_stream(warm)
+        except Exception as e:
+            self.error = f"ASR 模型加载失败: {e}"
+            self.log(f"!! {self.error}")
+            self.stop_event.set()
+            try:
+                self.mt_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            return
+        while not self.stop_event.is_set():
             item = self.asr_queue.get()
             if item is None or self.stop_event.is_set():
-                self.mt_queue.put(None)
                 break
             start, samples = item
             t = time.perf_counter()
@@ -357,59 +446,70 @@ class Pipeline:
             end = start + len(samples) / 16000
             self.stats["asr"] += elapsed
             self.log(f"[ASR {elapsed:5.2f}s] {text}")
-            self.add_event(start, end, "", text)
-            self.stats["segments"] += 1
-            self.write_srt()
+            try:
+                self.add_event(start, end, "", text)
+                self.stats["segments"] += 1
+                self.write_srt()
+            except Exception as e:
+                self.log(f"!! 字幕事件写入异常，跳过: {e}")
             if self.args.raw:
                 continue
             try:
                 self.mt_queue.put((start, end, text), timeout=1)
             except queue.Full:
                 self.log("!! 翻译队列满，丢弃一句")
+        try:
+            self.mt_queue.put_nowait(None)
+        except queue.Full:
+            pass
 
     def mt_worker(self):
-        done = False
-        while not done:
-            item = self.mt_queue.get()
-            if item is None or self.stop_event.is_set():
-                break
-            batch = [item]
-            deadline = time.time() + self.args.batch_wait
-            while len(batch) < self.args.batch_size:
-                remaining = deadline - time.time()
-                if remaining <= 0:
+        try:
+            done = False
+            while not done and not self.stop_event.is_set():
+                item = self.mt_queue.get()
+                if item is None or self.stop_event.is_set():
                     break
+                batch = [item]
+                deadline = time.time() + self.args.batch_wait
+                while len(batch) < self.args.batch_size:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        nxt = self.mt_queue.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        done = True
+                        break
+                    batch.append(nxt)
+                if self.stop_event.is_set():
+                    break
+                t = time.perf_counter()
+                items = []
+                prev_tail = self.last_tail
+                for i, (start, end, text) in enumerate(batch):
+                    right = batch[i + 1][2][:15] if i + 1 < len(batch) else ""
+                    items.append((text, prev_tail, right))
+                    prev_tail = text[-15:]
                 try:
-                    nxt = self.mt_queue.get(timeout=remaining)
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    done = True
-                    break
-                batch.append(nxt)
-            t = time.perf_counter()
-            items = []
-            prev_tail = self.last_tail
-            for i, (start, end, text) in enumerate(batch):
-                right = batch[i + 1][2][:15] if i + 1 < len(batch) else ""
-                items.append((text, prev_tail, right))
-                prev_tail = text[-15:]
-            try:
-                zhs = self.translator.translate_batch(items)
-            except Exception as e:
-                self.log(f"!! 翻译失败: {e}")
-                zhs = [x[2] for x in batch]
-            self.last_tail = batch[-1][2][-15:]
-            elapsed = time.perf_counter() - t
-            self.stats["mt"] += elapsed
-            self.log(f"[MT {elapsed:5.2f}s x{len(batch)}]")
-            for (start, end, text), zh in zip(batch, zhs):
-                if not zh:
-                    zh = text
-                self.log(f"  [{start:6.2f}-{end:6.2f}] {zh}")
-                self.fill_translation(start, zh)
-            self.write_srt()
-        self.finished.set()
+                    zhs = self.translator.translate_batch(items)
+                except Exception as e:
+                    self.log(f"!! 翻译失败: {e}")
+                    zhs = [x[2] for x in batch]
+                self.last_tail = batch[-1][2][-15:]
+                elapsed = time.perf_counter() - t
+                self.stats["mt"] += elapsed
+                self.log(f"[MT {elapsed:5.2f}s x{len(batch)}]")
+                for (start, end, text), zh in zip(batch, zhs):
+                    if not zh:
+                        zh = text
+                    self.log(f"  [{start:6.2f}-{end:6.2f}] {zh}")
+                    self.fill_translation(start, zh)
+                self.write_srt()
+        finally:
+            self.finished.set()
 
     def add_event(self, start, end, zh, jp):
         off = self.offset
@@ -425,6 +525,8 @@ class Pipeline:
                 a = max(a, (now or 0) + 0.1)
                 b = max(b, a + max(2.0, end - start))
         with self.lock:
+            cutoff = (now or 0.0) - 30.0
+            self.events = [ev for ev in self.events if ev[1] >= cutoff][-500:]
             for ev in self.events:
                 if ev[0] < a and ev[1] > a:
                     ev[1] = max(ev[0] + 0.5, a)
@@ -448,6 +550,7 @@ class Pipeline:
         self.ff_log = open(ROOT / "assets" / "ffmpeg.log", "w")
         bridge = None
         ff_proc = None
+        feeder = None
         try:
             if args.local:
                 media = str(Path(args.local).resolve())
@@ -460,12 +563,20 @@ class Pipeline:
                 self.player.start(media)
             else:
                 self.log("解析直播流地址...")
-                urls, inputs = resolve_live(args.url, args.height)
+                urls, inputs, headers_list = resolve_live_detail(args.url, args.height, log=self.log)
                 bridge = TcpBridge()
                 vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
+                if len(urls) == 1 and is_hls_url(urls[0]):
+                    feeder = HlsFeeder(urls[0], headers=headers_list[0], log=self.log)
+                    self.feeder = feeder
+                    feeder.start()
+                    self.log(f"HLS 并发预拉已启动（worker={feeder.workers}，超时重下 {feeder.seg_timeout}s）")
+                    input_part = ["-f", "mpegts", "-i", feeder.tcp_url()]
+                else:
+                    input_part = inputs
                 ffmpeg_cmd = [
                     "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
-                    *inputs,
+                    *input_part,
                     "-map", f"{vi}:v", "-c:v", "copy",
                     "-map", f"{ai}:a", "-c:a", "aac", "-b:a", "128k",
                     "-f", "matroska", "-flush_packets", "1", bridge.ffmpeg_url(bridge.av_port),
@@ -484,8 +595,11 @@ class Pipeline:
             threading.Thread(target=self.audio_reader, args=(ff_proc, bridge), daemon=True).start()
             threading.Thread(target=self.asr_worker, daemon=True).start()
             threading.Thread(target=self.mt_worker, daemon=True).start()
+            threading.Thread(target=self.osd_loop, name="Pipeline.osd_loop", daemon=True).start()
 
             while self.t0 is None:
+                if self.stop_event.is_set():
+                    return
                 if ff_proc.poll() is not None:
                     self.error = "ffmpeg 启动失败，见 assets/ffmpeg.log"
                     self.log("!! " + self.error)
@@ -494,15 +608,17 @@ class Pipeline:
                     self.error = "播放器启动失败，见 assets/mpv.log"
                     self.log("!! " + self.error)
                     return
-                time.sleep(0.1)
+                self.stop_event.wait(0.1)
 
             deadline = self.t0 + args.delay
             while time.time() < deadline:
+                if self.stop_event.is_set():
+                    return
                 if not self.player.alive():
                     self.error = "播放器在缓冲阶段退出"
                     self.log("!! " + self.error)
                     return
-                time.sleep(0.2)
+                self.stop_event.wait(0.2)
             try:
                 self.player.set_pause(False)
             except Exception as e:
@@ -510,7 +626,9 @@ class Pipeline:
                 self.log("!! " + self.error)
                 return
             self.unpaused = True
-            self.log(f"▶ 开始播放（落后直播约 {args.delay}s）")
+            cd = self.player.cache_duration()
+            cd_s = f"{cd:.1f}s" if isinstance(cd, (int, float)) else "?"
+            self.log(f"▶ 开始播放（设定延迟 {args.delay}s，实际已缓存媒体 {cd_s}）")
 
             start_wall = time.time()
             last_dbg = 0.0
@@ -520,28 +638,48 @@ class Pipeline:
                     break
                 if self.unpaused and time.time() - last_dbg > 15:
                     last_dbg = time.time()
-                    self.log(f"[sync] pos={self.player.time_pos()} audio_fed={self.audio_fed:.1f}")
+                    cd = self.player.cache_duration()
+                    cd_s = f"{cd:.1f}s" if isinstance(cd, (int, float)) else "?"
+                    self.log(f"[sync] pos={self.player.time_pos()} 缓存={cd_s} audio_fed={self.audio_fed:.1f}")
                 if ff_proc.poll() is not None:
                     self.log(f"[exit] ffmpeg 退出 code={ff_proc.returncode}")
                     break
-                time.sleep(0.5)
-            if not self.player.alive():
-                self.finished.wait(timeout=15)
-            deadline = time.time() + args.delay + 30
-            while self.player.alive() and time.time() < deadline:
-                if self.player.eof_reached():
-                    break
-                time.sleep(0.5)
-            time.sleep(1.5)
+                self.stop_event.wait(0.5)
+            if not self.stop_event.is_set():
+                if not self.player.alive():
+                    self.finished.wait(timeout=10)
+                deadline = time.time() + args.delay + 30
+                while self.player.alive() and not self.stop_event.is_set() and time.time() < deadline:
+                    if self.player.eof_reached():
+                        break
+                    time.sleep(0.5)
+                if not self.stop_event.is_set():
+                    time.sleep(1.5)
         except Exception as e:
             self.error = str(e)
             self.log(f"!! 管线异常: {e}")
         finally:
+            self.stop_event.set()
+            self._wake_workers()
             if ff_proc is not None:
-                ff_proc.kill()
+                try:
+                    ff_proc.kill()
+                    ff_proc.wait(timeout=3)
+                except Exception:
+                    pass
+            if hasattr(self.player, "clear_overlay"):
+                self.player.clear_overlay()
             self.player.stop()
+            if feeder is not None:
+                feeder.stop()
             if bridge is not None:
                 bridge.close()
+            if getattr(self, "ff_log", None) is not None:
+                try:
+                    self.ff_log.close()
+                except OSError:
+                    pass
+            self.finished.set()
             s = self.stats
             n = max(1, s["segments"])
             self.log(
