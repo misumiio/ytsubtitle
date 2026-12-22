@@ -34,5 +34,7 @@ def resolve_live(url, height):
     ).stdout.strip().splitlines()
     inputs = []
     for u in urls:
-        inputs += ["-live_start_index", "-1", "-i", u]
+        if "hls" in u.lower() or ".m3u8" in u.lower():
+            inputs += ["-live_start_index", "-1"]
+        inputs += ["-i", u]
     return urls, inputs
