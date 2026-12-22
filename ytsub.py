@@ -1,3 +1,5 @@
+#!/bin/sh
+"exec" "$(dirname $0)/.venv/bin/python" "$0" "$@"
 """ytsub: YouTube/本地视频 延迟播放 + 本地ASR + LLM整句翻译字幕.
 
 用法:
@@ -376,6 +378,11 @@ class Pipeline:
                 print("!! ASR 队列满，丢弃一段", flush=True)
 
     def asr_worker(self):
+        # 降低优先级：onnxruntime 推理线程会自旋占核，避免饿死 mpv 音频/渲染线程
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, 10)
+        except OSError:
+            pass
         rec = build_recognizer()
         warm = rec.create_stream()
         warm.accept_waveform(16000, np.zeros(16000, dtype=np.float32))
