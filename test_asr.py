@@ -6,7 +6,9 @@ import numpy as np
 import sherpa_onnx
 import soundfile as sf
 
-MODEL_DIR = Path.home() / ".local/share/vinput/models/sherpa-onnx/qwen3-asr-0.6b-int8"
+from core import config
+
+MODEL_DIR = Path(config.resolve_asr_dir(config.load()))
 
 
 def build_recognizer(num_threads=6):

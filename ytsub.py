@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
+from core import config
+from core.transport import TcpBridge
 from test_asr import build_recognizer
 from test_vad_asr import make_vad
 
@@ -112,17 +114,24 @@ class MpvIPC:
 
 
 class Translator:
-    def __init__(self, model):
+    def __init__(self, model=None, cfg=None):
         import httpx
 
-        cfg = json.load(open(Path.home() / ".pi/agent/models.json"))
-        prov = cfg["providers"]["ustc"]
-        self.url = prov["baseUrl"].rstrip("/") + "/chat/completions"
-        key = prov["apiKey"]
-        if key.startswith("$"):
-            key = os.environ[key[1:]]
-        self.headers = {"Authorization": "Bearer " + key}
-        self.model = model
+        cfg = cfg if cfg is not None else config.load()
+        if not cfg.get("api_base_url") or not cfg.get("api_key"):
+            imp = config.import_from_pi()
+            if imp:
+                cfg.update(imp)
+                config.save(cfg)
+                print(f"已从 pi 配置一次性迁移 API 设置到 {config.config_path()}", flush=True)
+            else:
+                raise RuntimeError(
+                    f"未配置翻译 API。请编辑 {config.config_path()} 填写 "
+                    "api_base_url / api_key / model（详见 README），或在 GUI 设置中配置。"
+                )
+        self.url = cfg["api_base_url"].rstrip("/") + "/chat/completions"
+        self.headers = {"Authorization": "Bearer " + cfg["api_key"]}
+        self.model = model or cfg.get("model") or "deepseek-flash"
         self.client = httpx.Client(timeout=60)
         self.context = []
 
@@ -299,11 +308,11 @@ class Pipeline:
             except Exception:
                 pass
 
-    def audio_reader(self, proc, fifo_pcm):
+    def audio_reader(self, proc, bridge):
         try:
-            stream = open(fifo_pcm, "rb") if fifo_pcm else proc.stdout
+            stream = bridge.accept_pcm() if bridge else proc.stdout
             self._audio_reader(stream)
-            if fifo_pcm:
+            if bridge:
                 stream.close()
         except Exception:
             import traceback
@@ -523,7 +532,7 @@ class Pipeline:
 
         self.mpv_log = open(ROOT / "assets" / "mpv.log", "w")
         self.ff_log = open(ROOT / "assets" / "ffmpeg.log", "w")
-        fifo_av = fifo_pcm = None
+        bridge = None
 
         if args.local:
             media = str(Path(args.local).resolve())
@@ -557,34 +566,30 @@ class Pipeline:
                 inputs = []
                 for u in urls:
                     inputs += ["-i", u]
-            fifo_av = f"/tmp/ytsub-av-{os.getpid()}.mkv"
-            fifo_pcm = f"/tmp/ytsub-pcm-{os.getpid()}.pipe"
-            for f in (fifo_av, fifo_pcm):
-                if Path(f).exists():
-                    os.unlink(f)
-                os.mkfifo(f)
+            bridge = TcpBridge()
             vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
-            # 单读取者：视频+音频 remux 进 matroska 管道给 mpv，
-            # 同一路音频同时解成 PCM 给 ASR。两条输出共享原点，offset 恒 0。
+            # 单读取者：视频+音频 remux 进 matroska 经 TCP 桥接进 mpv stdin，
+            # 同一路音频同时解成 PCM 经另一 TCP 端口给 ASR。两条输出共享原点，offset 恒 0。
             ffmpeg_cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
                 *inputs,
                 "-map", f"{vi}:v", "-c:v", "copy",
                 "-map", f"{ai}:a", "-c:a", "aac", "-b:a", "128k",
-                "-f", "matroska", "-flush_packets", "1", fifo_av,
+                "-f", "matroska", "-flush_packets", "1", bridge.ffmpeg_url(bridge.av_port),
                 "-map", f"{ai}:a", "-af", "aresample=async=1000:first_pts=0",
-                "-f", "s16le", "-ar", "16000", "-ac", "1", fifo_pcm,
+                "-f", "s16le", "-ar", "16000", "-ac", "1", bridge.ffmpeg_url(bridge.pcm_port),
             ]
             ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=self.ff_log)
-            mpv_cmd.append(fifo_av)
-            mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
+            mpv_cmd.append("-")
+            mpv_proc = subprocess.Popen(mpv_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.mpv_log)
+            bridge.start_av_bridge(mpv_proc.stdin)
 
         self.offset = 0.0 if args.local else args.offset
         self.p0, self.t1 = 0.0, time.time()
 
         self.ipc.connect()
         threading.Thread(target=self.translator.warmup, daemon=True).start()
-        threading.Thread(target=self.audio_reader, args=(ff_proc, fifo_pcm), daemon=True).start()
+        threading.Thread(target=self.audio_reader, args=(ff_proc, bridge), daemon=True).start()
         threading.Thread(target=self.asr_worker, daemon=True).start()
         threading.Thread(target=self.mt_worker, daemon=True).start()
 
@@ -652,9 +657,8 @@ class Pipeline:
         finally:
             ff_proc.kill()
             mpv_proc.terminate()
-            for f in (fifo_av, fifo_pcm):
-                if f and Path(f).exists():
-                    os.unlink(f)
+            if bridge is not None:
+                bridge.close()
             s = self.stats
             n = max(1, s["segments"])
             print(
@@ -667,20 +671,32 @@ class Pipeline:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("url", nargs="?", help="YouTube 直播/视频 URL")
+    ap.add_argument("url", nargs="?", help="YouTube/B站 直播 URL")
     ap.add_argument("--local", help="本地媒体文件（测试模式）")
-    ap.add_argument("--delay", type=float, default=8.5)
-    ap.add_argument("--max-speech", type=float, default=6.0, help="VAD 强制分段上限(秒)")
+    ap.add_argument("--delay", type=float, default=None)
+    ap.add_argument("--max-speech", type=float, default=None, help="VAD 强制分段上限(秒)")
     ap.add_argument("--offset", type=float, default=0.0, help="手动字幕时间偏移(秒)")
-    ap.add_argument("--model", default="deepseek-flash")
-    ap.add_argument("--batch-wait", type=float, default=0.8, help="攒批等待秒数")
-    ap.add_argument("--batch-size", type=int, default=3, help="单次请求最多合并句数")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--batch-wait", type=float, default=None, help="攒批等待秒数")
+    ap.add_argument("--batch-size", type=int, default=None, help="单次请求最多合并句数")
     ap.add_argument("--headless", action="store_true", help="无窗口模式（自动测试用）")
     ap.add_argument("--duration", type=float, default=0, help="测试时长上限(秒)，0=不限")
-    ap.add_argument("--height", type=int, default=720, help="视频分辨率上限")
+    ap.add_argument("--height", type=int, default=None, help="视频分辨率上限")
     ap.add_argument("--stall", action="store_true", help="允许暂停视频等翻译（默认不允许）")
     ap.add_argument("--raw", action="store_true", help="只显示原文字幕，不翻译（同步调试用）")
+    ap.add_argument("--show-config", action="store_true", help="打印配置文件路径与当前配置后退出")
     args = ap.parse_args()
+    cfg = config.load()
+    if args.show_config:
+        safe = dict(cfg)
+        if safe.get("api_key"):
+            safe["api_key"] = "<已设置，隐藏>"
+        print(f"配置文件: {config.config_path()}")
+        print(json.dumps(safe, ensure_ascii=False, indent=2))
+        return
+    for key in ("delay", "max_speech", "model", "batch_wait", "batch_size", "height"):
+        if getattr(args, key) is None:
+            setattr(args, key, cfg[key])
     if not args.url and not args.local:
         ap.error("需要 URL 或 --local")
     Pipeline(args).run()
