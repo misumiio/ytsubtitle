@@ -21,7 +21,7 @@ MPV_RENDER_PARAM_API_TYPE = 1
 MPV_RENDER_PARAM_OPENGL_INIT_PARAMS = 2
 MPV_RENDER_PARAM_OPENGL_FBO = 3
 MPV_RENDER_PARAM_FLIP_Y = 4
-MPV_RENDER_PARAM_ADVANCED_CONTROL = 12
+MPV_RENDER_PARAM_ADVANCED_CONTROL = 10
 
 MPV_RENDER_UPDATE_FRAME = 1
 
@@ -75,6 +75,7 @@ class MpvCore:
         ctypes.CDLL(None).setlocale(1, b"C")
         self._lock = threading.RLock()
         self.handle = _lib.mpv_create()
+        self._render_lock = threading.Lock()
         if not self.handle:
             raise RuntimeError("mpv_create 失败")
         base = {
@@ -168,7 +169,8 @@ class MpvCore:
         _lib.mpv_render_context_set_update_callback(self._render_ctx, ctypes.cast(cb, ctypes.c_void_p), None)
 
     def render(self, fbo, w, h):
-        with self._lock:
+        # 渲染只在 Qt 主线程调用；用独立渲染锁而非大锁，避免字幕/查询调用排在 render 阻塞等待后面
+        with self._render_lock:
             return self._render(fbo, w, h)
 
     def _render(self, fbo, w, h):

@@ -27,7 +27,10 @@ DEFAULTS = {
     "batch_wait": 0.8,
     "batch_size": 3,
     "sub_mode": "bilingual",
-    "cookies_from_browser": "",
+    "cookies_from_browser": "firefox",
+    "proxy": "",
+    "fast_start": True,
+    "buffer_guard": True,
 }
 
 
@@ -54,6 +57,12 @@ def load() -> dict:
         except (json.JSONDecodeError, OSError):
             pass
     return cfg
+
+
+def get_proxy(cfg: dict | None = None) -> str | None:
+    c = cfg if cfg is not None else load()
+    v = str(c.get("proxy") or "").strip()
+    return v or None
 
 
 def save(cfg: dict):

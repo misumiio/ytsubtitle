@@ -105,6 +105,9 @@ class ExternalPlayer:
     def cache_duration(self):
         return self.ipc.get("demuxer-cache-duration")
 
+    def paused_for_cache(self):
+        return bool(self.ipc.get("paused-for-cache"))
+
     def sub_add(self, path):
         self.ipc.cmd("sub-add", str(path), "select")
 
@@ -174,6 +177,11 @@ class EmbeddedPlayer:
             return None
         return self.mpv.get("demuxer-cache-duration", 5)
 
+    def paused_for_cache(self):
+        if self._stopped:
+            return False
+        return bool(self.mpv.get("paused-for-cache", 3))
+
     def sub_add(self, path):
         if self._stopped:
             return
@@ -206,8 +214,6 @@ class EmbeddedPlayer:
             pass
 
     def clear_overlay(self):
-        if self._stopped:
-            return
         try:
             self.mpv.command("osd-overlay", 7, "none", "", 0, 0, 0)
         except Exception:
@@ -222,6 +228,8 @@ class EmbeddedPlayer:
         return not self._stopped
 
     def stop(self):
+        if not self._stopped:
+            self.clear_overlay()
         self._stopped = True
         try:
             self.mpv.command("stop")

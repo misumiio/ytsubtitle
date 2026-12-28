@@ -36,6 +36,28 @@ BATCH_SYSTEM = (
 )
 
 
+def _yt_video_id(url):
+    from urllib.parse import urlparse, parse_qs
+
+    try:
+        p = urlparse(url)
+        if "youtu.be" in p.netloc:
+            vid = p.path.strip("/").split("/")[0]
+            if len(vid) == 11:
+                return vid
+        q = parse_qs(p.query)
+        if q.get("v") and len(q["v"][0]) == 11:
+            return q["v"][0]
+        parts = [x for x in p.path.split("/") if x]
+        for i, seg in enumerate(parts):
+            if seg in ("live", "shorts", "embed") and i + 1 < len(parts) and len(parts[i + 1]) == 11:
+                return parts[i + 1]
+    except Exception:
+        pass
+    m = re.search(r"(?:v=|youtu\.be/|/live/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else None
+
+
 def srt_ts(t):
     t = max(0.0, t)
     h = int(t // 3600)
@@ -182,6 +204,12 @@ class Pipeline:
         self.stats = {"segments": 0, "late": 0, "asr": 0.0, "mt": 0.0, "stalls": 0}
         self.error = None
         self.feeder = None
+        self.chat_client = None
+        self.t_unpause = None
+        self._guard_paused = False
+        self._guard_deadline = 0.0
+        self._last_guard = 0.0
+        self._height_switch_lock = threading.Lock()
 
     def _wake_workers(self):
         for q in (self.asr_queue, self.mt_queue):
@@ -193,7 +221,89 @@ class Pipeline:
     def request_stop(self):
         self.stop_event.set()
         self._wake_workers()
+        if self.chat_client is not None:
+            self.chat_client.stop()
         self.player.stop()
+
+    def _buffer_guard_tick(self):
+        if self.args.local or self.feeder is None or not self.unpaused or self.stop_event.is_set():
+            return
+        if not config.load().get("buffer_guard", True):
+            return
+        now = time.time()
+        if self._guard_paused and self.stop_event.is_set():
+            self._guard_paused = False
+            return
+        cd = self.player.cache_duration()
+        pfc = self.player.paused_for_cache() if hasattr(self.player, "paused_for_cache") else False
+        if self._guard_paused:
+            if (isinstance(cd, (int, float)) and cd >= 6.0 and not pfc) or now >= self._guard_deadline:
+                try:
+                    self.player.set_pause(False)
+                except Exception:
+                    pass
+                self._guard_paused = False
+                self.log("🛡 护底完成，恢复连续播放")
+            return
+        # 只在 mpv 未自行进入饿停(pfc=0)但缓存贴地（<2.2s）时介入；20s 冷却，单次最多 6s，开播前 8s 不触发
+        if (
+            not pfc and isinstance(cd, (int, float)) and cd < 2.2
+            and now - self._last_guard > 20.0 and (now - (self.t_unpause or now)) > 8.0
+        ):
+            try:
+                self.player.set_pause(True)
+            except Exception:
+                return
+            self._guard_paused = True
+            self._guard_deadline = now + 6.0
+            self._last_guard = now
+            self.log("🛡 缓存偏薄（<2.2s），做一次简短护底缓冲避免连续微卡…")
+
+    def program_time_now(self):
+        if not self.unpaused or self.feeder is None or not self.feeder.pdt_origin:
+            return None
+        try:
+            pos = self.player.time_pos()
+        except Exception:
+            return None
+        if pos is None:
+            return None
+        return self.feeder.pdt_origin + float(pos)
+
+    def switch_resolution(self, height):
+        """热切换清晰度：仅替换 HlsFeeder 尚未下载的后续分片源，不重开播放器。"""
+        with self._height_switch_lock:
+            if self.args.local or self.feeder is None or self.stop_event.is_set():
+                self.log("当前不是正在播放的直播 HLS，清晰度已保存、将在下次开播时生效")
+                return False
+            try:
+                from core.sources import resolve_hls_variant
+
+                new_m3u8, new_hdrs, actual_h, fps = resolve_hls_variant(self.args.url, int(height), log=self.log)
+                if self.stop_event.is_set() or self.feeder is None:
+                    return False
+                self.feeder.switch_variant(new_m3u8, new_hdrs, log=self.log)
+                self.args.height = int(height)
+                self.log(f"✔ 清晰度已热切换为 {actual_h}p（新拉取的片段生效，已缓冲内容保持原清晰度）")
+                return True
+            except Exception as e:
+                self.log(f"!! 清晰度切换失败（不影响当前播放）: {e}")
+                return False
+
+    def chat_delay_estimate(self):
+        pt = self.program_time_now()
+        if pt is None:
+            return None
+        lag = time.time() - pt
+        return lag if 0 <= lag <= 600 else None
+
+    def poll_chat(self, max_items=60):
+        if self.chat_client is None or not self.unpaused or self.stop_event.is_set():
+            return []
+        pt = self.program_time_now()
+        if pt is None:
+            pt = time.time() - (getattr(self.args, "delay", 9.0) + 12.0)
+        return self.chat_client.pop_due(pt, max_items=max_items)
 
     def mpv_time_now(self):
         if not self.unpaused:
@@ -563,11 +673,26 @@ class Pipeline:
                 self.player.start(media)
             else:
                 self.log("解析直播流地址...")
+                yt_vid = _yt_video_id(args.url)
+                if yt_vid:
+                    try:
+                        from core.youtube_chat import YouTubeChat
+
+                        self.chat_client = YouTubeChat(yt_vid, log=self.log)
+                        self.chat_client.start()
+                        self.log("YouTube 实时聊天已启动（弹幕随视频延迟同步，仅原文不翻译）")
+                    except Exception as e:
+                        self.log(f"!! 聊天室初始化异常（不影响播放）: {e}")
+                        self.chat_client = None
                 urls, inputs, headers_list = resolve_live_detail(args.url, args.height, log=self.log)
                 bridge = TcpBridge()
                 vi, ai = ("0", "0") if len(urls) == 1 else ("0", "1")
                 if len(urls) == 1 and is_hls_url(urls[0]):
-                    feeder = HlsFeeder(urls[0], headers=headers_list[0], log=self.log)
+                    fast_start = bool(config.load().get("fast_start", True))
+                    backlog_secs = min(22.0, max(6.0, float(args.delay) + 4.0)) if fast_start else None
+                    feeder = HlsFeeder(
+                        urls[0], headers=headers_list[0], log=self.log, start_backlog_secs=backlog_secs
+                    )
                     self.feeder = feeder
                     feeder.start()
                     self.log(f"HLS 并发预拉已启动（worker={feeder.workers}，超时重下 {feeder.seg_timeout}s）")
@@ -583,7 +708,11 @@ class Pipeline:
                     "-map", f"{ai}:a", "-af", "aresample=async=1000:first_pts=0",
                     "-f", "s16le", "-ar", "16000", "-ac", "1", bridge.ffmpeg_url(bridge.pcm_port),
                 ]
-                ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=self.ff_log)
+                ff_env = None
+                proxy = config.get_proxy()
+                if proxy:
+                    ff_env = dict(os.environ, http_proxy=proxy, https_proxy=proxy, no_proxy="127.0.0.1,localhost")
+                ff_proc = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=self.ff_log, env=ff_env)
                 if getattr(self.player, "embedded", False):
                     sock = bridge.accept_av()
                     self.player.start(f"fd://{sock.fileno()}")
@@ -610,15 +739,42 @@ class Pipeline:
                     return
                 self.stop_event.wait(0.1)
 
-            deadline = self.t0 + args.delay
-            while time.time() < deadline:
-                if self.stop_event.is_set():
-                    return
-                if not self.player.alive():
-                    self.error = "播放器在缓冲阶段退出"
-                    self.log("!! " + self.error)
-                    return
-                self.stop_event.wait(0.2)
+            fast_start = bool(config.load().get("fast_start", True)) and not args.local
+            reason = "固定等待"
+            t_wait0 = time.time()
+            if fast_start:
+                target_cd = max(8.0, float(args.delay))
+                hard_cap = max(float(args.delay) * 1.5, float(args.delay) + 4.0)
+                reason = f"媒体缓存达标({target_cd:.0f}s)"
+                while True:
+                    if self.stop_event.is_set():
+                        return
+                    if not self.player.alive():
+                        self.error = "播放器在缓冲阶段退出"
+                        self.log("!! " + self.error)
+                        return
+                    if ff_proc.poll() is not None:
+                        self.error = "ffmpeg 在缓冲阶段退出"
+                        self.log("!! " + self.error)
+                        return
+                    elapsed_w = time.time() - t_wait0
+                    cd_now = self.player.cache_duration()
+                    if isinstance(cd_now, (int, float)) and cd_now >= target_cd and elapsed_w >= 1.5:
+                        break
+                    if elapsed_w >= hard_cap:
+                        reason = f"预热兜底上限 {hard_cap:.1f}s"
+                        break
+                    self.stop_event.wait(0.15)
+            else:
+                deadline = self.t0 + args.delay
+                while time.time() < deadline:
+                    if self.stop_event.is_set():
+                        return
+                    if not self.player.alive():
+                        self.error = "播放器在缓冲阶段退出"
+                        self.log("!! " + self.error)
+                        return
+                    self.stop_event.wait(0.2)
             try:
                 self.player.set_pause(False)
             except Exception as e:
@@ -626,9 +782,11 @@ class Pipeline:
                 self.log("!! " + self.error)
                 return
             self.unpaused = True
+            self.t_unpause = time.time()
             cd = self.player.cache_duration()
             cd_s = f"{cd:.1f}s" if isinstance(cd, (int, float)) else "?"
-            self.log(f"▶ 开始播放（设定延迟 {args.delay}s，实际已缓存媒体 {cd_s}）")
+            warmup_s = time.time() - self.t0
+            self.log(f"▶ 开始播放（首帧后预热 {warmup_s:.1f}s [{reason}]，实际已缓存媒体 {cd_s}，设定延迟 {args.delay}s）")
 
             start_wall = time.time()
             last_dbg = 0.0
@@ -644,6 +802,7 @@ class Pipeline:
                 if ff_proc.poll() is not None:
                     self.log(f"[exit] ffmpeg 退出 code={ff_proc.returncode}")
                     break
+                self._buffer_guard_tick()
                 self.stop_event.wait(0.5)
             if not self.stop_event.is_set():
                 if not self.player.alive():
@@ -660,6 +819,7 @@ class Pipeline:
             self.log(f"!! 管线异常: {e}")
         finally:
             self.stop_event.set()
+            self._guard_paused = False
             self._wake_workers()
             if ff_proc is not None:
                 try:
@@ -667,6 +827,8 @@ class Pipeline:
                     ff_proc.wait(timeout=3)
                 except Exception:
                     pass
+            if self.chat_client is not None:
+                self.chat_client.stop()
             if hasattr(self.player, "clear_overlay"):
                 self.player.clear_overlay()
             self.player.stop()

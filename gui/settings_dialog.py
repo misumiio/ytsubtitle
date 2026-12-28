@@ -60,8 +60,12 @@ class SettingsDialog(QDialog):
         self.max_speech.setRange(2.0, 20.0)
         self.max_speech.setValue(cfg.get("max_speech", 6.0))
         self.cookies_browser = QLineEdit(cfg.get("cookies_from_browser", ""))
-        self.cookies_browser.setPlaceholderText("留空自动尝试；可填 firefox / chrome / chromium")
+        self.cookies_browser.setPlaceholderText("默认 firefox；可填 firefox / chrome / chromium")
         form.addRow("Cookies 浏览器", self.cookies_browser)
+
+        self.proxy = QLineEdit(cfg.get("proxy", ""))
+        self.proxy.setPlaceholderText("留空直连；例如 http://127.0.0.1:10808（YouTube 流量使用，翻译 API 保持直连）")
+        form.addRow("网络代理", self.proxy)
 
         form.addRow("分段上限(秒)", self.max_speech)
 
@@ -98,6 +102,7 @@ class SettingsDialog(QDialog):
             "height": self.height.value(),
             "max_speech": self.max_speech.value(),
             "cookies_from_browser": self.cookies_browser.text().strip(),
+            "proxy": self.proxy.text().strip(),
             "batch_wait": self.batch_wait.value(),
             "batch_size": self.batch_size.value(),
         })

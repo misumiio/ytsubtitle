@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -14,6 +15,7 @@ YTDLP = str(_venv_ytdlp) if _venv_ytdlp.exists() else "yt-dlp"
 YTDLP_EXTRA = ["--remote-components", "ejs:github"] if _venv_ytdlp.exists() else []
 
 _RESOLVE_CACHE = {}
+_CACHE_LOCK = threading.Lock()
 _CACHE_TTL = 60.0
 
 
@@ -32,8 +34,9 @@ def _extract_error(stderr):
     return msg[:220]
 
 
-def _run_ytdlp(args, timeout=18):
-    cmd = [YTDLP, *YTDLP_EXTRA, *args]
+def _run_ytdlp(args, timeout=12):
+    proxy = config.get_proxy()
+    cmd = [YTDLP, *YTDLP_EXTRA, *(["--proxy", proxy] if proxy else []), *args]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -50,20 +53,6 @@ def _check_is_live(info):
     if ls == "is_upcoming":
         raise RuntimeError("直播尚未开始（预约直播还未开播）")
     raise RuntimeError("直播已结束（该链接当前不是直播中状态，可能是回放录像）")
-
-
-def _detect_browsers():
-    home = Path.home()
-    cands = [
-        ("firefox", [home / ".mozilla" / "firefox"]),
-        ("chrome", [home / ".config" / "google-chrome"]),
-        ("chromium", [home / ".config" / "chromium"]),
-    ]
-    found = []
-    for name, dirs in cands:
-        if any(d.exists() for d in dirs):
-            found.append(name)
-    return found
 
 
 def is_hls_url(url):
@@ -96,6 +85,53 @@ def _has_video(fmt):
 def _has_audio(fmt):
     a = fmt.get("acodec")
     return bool(a and a != "none")
+
+
+def _select_combined_hls(fmts, height):
+    combined = [f for f in fmts if _has_video(f) and _has_audio(f)]
+    hls_combined = [f for f in combined if _is_m3u8(f["url"], f.get("protocol"))]
+    pool = hls_combined or combined
+    within = [f for f in pool if (f.get("height") or 0) <= height]
+    if within:
+        return max(within, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+    if pool:
+        return min(pool, key=lambda f: abs((f.get("height") or 0) - height))
+    return None
+
+
+def resolve_hls_variant(url, height, log=None):
+    """返回 (hls_url, headers_dict, actual_height, fps) 供免重启切换清晰度。优先复用 10 分钟内格式缓存，不重复调 yt-dlp。"""
+    cfg = config.load()
+    cookies_cfg = (cfg.get("cookies_from_browser") or "").strip()
+    now = time.time()
+
+    def lookup():
+        with _CACHE_LOCK:
+            for (u0, _h, c0), val in list(_RESOLVE_CACHE.items()):
+                if u0 == url and c0 == cookies_cfg and now - val[0] < 600.0 and len(val) >= 5 and val[4]:
+                    return val[4]
+        return None
+
+    fmts = lookup()
+    if fmts is None:
+        # 清理可能存在的旧 4 元组条目（防止 resolve_live_detail 命中 60s 旧缓存不刷新格式），再只解析一次
+        with _CACHE_LOCK:
+            for k_old in [k for k in list(_RESOLVE_CACHE.keys()) if k[0] == url and k[2] == cookies_cfg]:
+                val = _RESOLVE_CACHE.get(k_old)
+                if val is not None and (len(val) < 5 or not val[4]):
+                    _RESOLVE_CACHE.pop(k_old, None)
+        resolve_live_detail(url, int(height or 720), log=log)
+        fmts = lookup()
+
+    fmts = fmts or []
+    if "bilibili.com" in url:
+        m3u8 = [f for f in fmts if "m3u8" in (f.get("protocol") or "")]
+        fmt = (m3u8 or fmts)[0] if fmts else None
+    else:
+        fmt = _select_combined_hls(fmts, int(height or 720))
+    if fmt is None:
+        raise RuntimeError("未找到可热切换的单流 HLS 清晰度格式")
+    return fmt["url"], dict(fmt.get("http_headers") or {}), fmt.get("height"), fmt.get("fps")
 
 
 def _select_youtube(info, height):
@@ -140,7 +176,8 @@ def resolve_live_detail(url, height, log=None):
     cookies_cfg = (cfg.get("cookies_from_browser") or "").strip()
 
     key = (url, int(height or 0), cookies_cfg)
-    cached = _RESOLVE_CACHE.get(key)
+    with _CACHE_LOCK:
+        cached = _RESOLVE_CACHE.get(key)
     now = time.time()
     if cached and now - cached[0] < _CACHE_TTL:
         return cached[1], list(cached[2]), list(cached[3])
@@ -158,25 +195,19 @@ def resolve_live_detail(url, height, log=None):
             fmt = (m3u8 or fmts)[0]
             urls, inputs, headers_list = _single_input(fmt)
         else:
+            primary = cookies_cfg or "firefox"
             try:
-                info = attempt([])
-            except RuntimeError as e1:
-                browsers = [cookies_cfg] if cookies_cfg else _detect_browsers()
-                info = None
-                last_err = e1
-                for br in browsers:
-                    if log:
-                        log(f"匿名解析失败（{e1}），尝试使用 {br} cookies 重试...")
-                    try:
-                        info = attempt([
-                            "--cookies-from-browser", br,
-                            "--extractor-args", "youtube:player_client=web",
-                        ], timeout=45)
-                        break
-                    except RuntimeError as e2:
-                        last_err = e2
-                if info is None:
-                    raise last_err
+                info = attempt([
+                    "--cookies-from-browser", primary,
+                    "--extractor-args", "youtube:player_client=web",
+                ], timeout=40)
+            except RuntimeError as e0:
+                if log:
+                    log(f"{primary} cookies 解析未成功（{e0}），回退匿名解析…")
+                try:
+                    info = attempt([], timeout=15)
+                except RuntimeError as e1:
+                    raise RuntimeError(f"cookies 解析失败（{e0}）；匿名回退也失败（{e1}）") from e1
             _check_is_live(info)
             urls, inputs, headers_list = _select_youtube(info, int(height or 720))
     except RuntimeError:
@@ -184,5 +215,6 @@ def resolve_live_detail(url, height, log=None):
     except Exception as e:
         raise RuntimeError(f"解析直播地址失败: {e}") from e
 
-    _RESOLVE_CACHE[key] = (now, urls, list(inputs), list(headers_list))
+    with _CACHE_LOCK:
+        _RESOLVE_CACHE[key] = (now, urls, list(inputs), list(headers_list), (info or {}).get("formats") or [])
     return urls, inputs, headers_list
